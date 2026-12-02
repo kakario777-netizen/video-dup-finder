@@ -11,7 +11,7 @@ import matcher
 import mover
 import sources
 
-DEFAULTS = {"mode": "quick", "thumbs": True, "broken": True, "precise": False, "audio": True, "sens": "보통", "workers": 0}
+DEFAULTS = {"mode": "quick", "thumbs": True, "dur": True, "broken": True, "precise": False, "audio": True, "sens": "보통", "workers": 0}
 
 
 def fmt_size(n):
@@ -193,7 +193,7 @@ class Scan:
 
     # ─────────────────────────────────────
     def _exact(self, items):
-        """크기 같은 파일 → 앞·가운데·뒤 조각 해시 → (일반 폴더는) 전체 해시로 확정. 영상으로 열지 않음"""
+        """크기 같은 파일 → 앞·가운데·끝 조각(각 256KB) 비교 → (옵션) 재생 길이 비교. 파일 전체는 읽지 않음"""
         by_size = {}
         for it in items:
             if it["size"] > 0:
@@ -223,57 +223,47 @@ class Scan:
                         else:
                             self.cache.put(it["key"], qhash=q)
                 done += 1
-                self.say("hash", f"같은 크기 파일 빠르게 비교 {done}/{total} · {it['name']}", done / max(1, total) * 0.3)
+                self.say("hash", f"같은 크기 파일 조각 비교 {done}/{total} · {it['name']}", done / max(1, total) * 0.85)
                 if q:
                     byq.setdefault(q, []).append(it)
             qgroups += [x for x in byq.values() if len(x) > 1]
-        # 전체 해시 (진행률은 읽은 용량 기준)
-        need = [it for qg in qgroups if all(self.srcs[x["src"]].kind == "local" for x in qg) for it in qg]
-        tot_b = sum(it["size"] for it in need) or 1
-        st = {"b": 0, "t0": time.time(), "last": 0}
-
-        def prog(n, name):
-            st["b"] += n
-            now = time.time()
-            if now - st["last"] > 0.25:
-                st["last"] = now
-                fr = st["b"] / tot_b
-                el = now - st["t0"]
-                eta = f" · 남은 시간 약 {fpm.fmt_t(el / fr * (1 - fr))}" if fr > 0.01 and el > 3 else ""
-                self.say("hash", f"완전히 같은지 끝까지 확인 {fmt_size(st['b'])}/{fmt_size(tot_b)}{eta} · {name}",
-                         0.3 + 0.7 * fr)
-
-        for qg in qgroups:
-            if all(self.srcs[x["src"]].kind == "local" for x in qg):
-                byf = {}
-                for it in qg:
-                    if self.stopped():
-                        return []
-                    c = self.cache.get(it["key"]) or {}
-                    fh = c.get("fhash")
-                    if not fh:
-                        self.log(f"전체 해시: {it['path']} ({fmt_size(it['size'])})")
-                        try:
-                            fh = fpm.full_hash(self.srcs[it["src"]], it, self.stopped,
-                                               lambda n, nm=it["name"]: prog(n, nm))
-                        except Exception as e:
-                            self.log(f"전체 해시 실패: {it['path']} · {e}")
-                            fh = None
-                        if fh:
-                            if self.cache.get(it["key"]):
-                                self.cache.set_field(it["key"], "fhash", fh)
-                            else:
-                                self.cache.put(it["key"], fhash=fh)
-                    else:
-                        prog(it["size"], it["name"])
-                    if fh:
-                        byf.setdefault(fh, []).append(it)
-                groups += [x for x in byf.values() if len(x) > 1]
-            else:
-                groups.append(qg)  # FTP 는 조각 해시까지만 (전체를 내려받지 않음)
+        # 크기 + 앞·가운데·끝 조각이 같으면 같은 파일 (끝까지 다시 읽지 않음)
+        groups = qgroups
+        if self.opts.get("dur", True) and groups:
+            groups = self._split_by_duration(groups)
         for g in groups:
             g.sort(key=lambda x: (len(x["path"]), x["path"]))
         return groups
+
+    def _split_by_duration(self, groups):
+        """같은 파일 후보를 재생 길이로 한 번 더 나눔 — 영상 앞부분 정보(헤더)만 잠깐 읽음"""
+        out = []
+        n = sum(len(g) for g in groups)
+        k = 0
+        for g in groups:
+            by = {}
+            for it in g:
+                if self.stopped():
+                    return []
+                k += 1
+                c = self.cache.get(it["key"]) or {}
+                info = c.get("info")
+                if not info:
+                    try:
+                        info = fpm.probe(self.srcs[it["src"]].input_url(it), it["size"])
+                    except Exception:
+                        info = None
+                    if info:
+                        if c:
+                            self.cache.set_field(it["key"], "info", __import__("json").dumps(info))
+                        else:
+                            self.cache.put(it["key"], info=info)
+                self.say("hash", f"길이 확인 {k}/{n} · {it['name']}", 0.85 + 0.15 * k / max(1, n))
+                it["info"] = info
+                d = round(info["duration"]) if info and info.get("duration") else None
+                by.setdefault(d, []).append(it)
+            out += [x for x in by.values() if len(x) > 1]
+        return out
 
     def _analyze(self, reps, mode, ent, broken):
         opts = self.opts

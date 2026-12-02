@@ -42,7 +42,7 @@ def cfg_path():
 
 
 def load_cfg():
-    c = {"targets": [], "mode": "quick", "thumbs": True, "broken": True, "precise": False, "audio": True, "sens": "보통", "workers": 0,
+    c = {"targets": [], "mode": "quick", "thumbs": True, "dur": True, "broken": True, "precise": False, "audio": True, "sens": "보통", "workers": 0,
          "dest": "", "geometry": "1480x920", "hide_done": False}
     try:
         with open(cfg_path(), encoding="utf-8") as f:
@@ -67,6 +67,29 @@ def save_cfg(c):
             json.dump(x, f, ensure_ascii=False, indent=1)
     except Exception:
         pass
+
+
+def to_recycle(paths):
+    """파일을 휴지통으로 (윈도우). 안 되면 그냥 삭제"""
+    paths = [os.path.abspath(p) for p in paths if os.path.exists(p)]
+    if not paths:
+        return
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                        ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                        ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+        # FO_DELETE=3, 휴지통(ALLOWUNDO) + 확인창·진행창·오류창 없음
+        op = SHFILEOPSTRUCTW(None, 3, "\0".join(paths) + "\0\0", None, 0x0040 | 0x0010 | 0x0004 | 0x0400, False,
+                             None, None)
+        if ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0:
+            return
+    for p in paths:
+        os.remove(p)
 
 
 def fit_image(path, w, h, bg=(24, 24, 24)):
@@ -215,13 +238,19 @@ class App:
         self.v_thumbs = tk.BooleanVar(value=self.cfg.get("thumbs", True))
         ttk.Radiobutton(of, text="빠른 검사 — 완전히 같은 파일만 (영상을 열지 않음)", value="quick",
                         variable=self.v_mode, command=self._mode_changed).grid(row=0, column=0, sticky="w")
-        self.w_thumbs = ttk.Checkbutton(of, text="찾은 중복만 썸네일 1장", variable=self.v_thumbs)
-        self.w_thumbs.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.v_dur = tk.BooleanVar(value=self.cfg.get("dur", True))
+        qf = ttk.Frame(of)
+        qf.grid(row=1, column=0, columnspan=2, sticky="w", padx=(22, 0))
+        ttk.Label(qf, text="크기 + 앞·가운데·끝 조각 비교", foreground="#555").pack(side="left")
+        self.w_dur = ttk.Checkbutton(qf, text="길이도 비교", variable=self.v_dur)
+        self.w_dur.pack(side="left", padx=(10, 0))
+        self.w_thumbs = ttk.Checkbutton(qf, text="찾은 중복만 썸네일 1장", variable=self.v_thumbs)
+        self.w_thumbs.pack(side="left", padx=(10, 0))
         ttk.Radiobutton(of, text="내용 검사 — 화질·길이·자막이 달라도 찾음 (느림)", value="content",
-                        variable=self.v_mode, command=self._mode_changed).grid(row=1, column=0, columnspan=2, sticky="w")
+                        variable=self.v_mode, command=self._mode_changed).grid(row=2, column=0, columnspan=2, sticky="w")
         self.opt_ws = []
         sub = ttk.Frame(of)
-        sub.grid(row=2, column=0, columnspan=2, sticky="w", padx=(22, 0))
+        sub.grid(row=3, column=0, columnspan=2, sticky="w", padx=(22, 0))
         for k, (t, v) in enumerate((("깨진 영상도 찾기", self.v_broken), ("소리도 비교", self.v_audio),
                                     ("정밀 검사 (모든 장면)", self.v_precise))):
             w = ttk.Checkbutton(sub, text=t, variable=v)
@@ -263,7 +292,8 @@ class App:
         ttk.Label(left, text="저장된 검색 결과", style="Title.TLabel").pack(anchor="w")
         lf = ttk.Frame(left)
         lf.pack(fill="both", expand=True, pady=4)
-        self.saved = tk.Listbox(lf, width=34, activestyle="none", font=(FONT, 9), exportselection=False)
+        self.saved = tk.Listbox(lf, width=34, activestyle="none", font=(FONT, 9), exportselection=False,
+                                selectmode="extended")
         ssb = ttk.Scrollbar(lf, command=self.saved.yview)
         self.saved.configure(yscrollcommand=ssb.set)
         self.saved.pack(side="left", fill="both", expand=True)
@@ -275,6 +305,8 @@ class App:
         ttk.Button(sb2, text="열기", command=self.open_saved).pack(side="left", fill="x", expand=True)
         ttk.Button(sb2, text="엑셀로 보기", command=self.open_saved_xlsx).pack(side="left", fill="x", expand=True, padx=2)
         ttk.Button(sb2, text="폴더", command=lambda: fftools.open_file(results.results_dir())).pack(side="left")
+        ttk.Button(left, text="선택한 결과 삭제", command=self.delete_saved).pack(fill="x", pady=(3, 0))
+        self.saved.bind("<Delete>", lambda e: self.delete_saved())
         # 오른쪽: 결과
         right = ttk.Frame(body)
         body.add(right, weight=1)
@@ -355,6 +387,7 @@ class App:
     def _mode_changed(self):
         on = self.v_mode.get() == "content"
         self.w_thumbs.config(state="disabled" if on else "normal")
+        self.w_dur.config(state="disabled" if on else "normal")
         for w in self.opt_ws:
             try:
                 w.config(state=("readonly" if isinstance(w, ttk.Combobox) else "normal") if on else "disabled")
@@ -419,7 +452,7 @@ class App:
 
     # ───────────────────────── 검사 ─────────────────────────
     def _opts(self):
-        return {"mode": self.v_mode.get(), "thumbs": self.v_thumbs.get(), "broken": self.v_broken.get(), "audio": self.v_audio.get(),
+        return {"mode": self.v_mode.get(), "thumbs": self.v_thumbs.get(), "dur": self.v_dur.get(), "broken": self.v_broken.get(), "audio": self.v_audio.get(),
                 "precise": self.v_precise.get(),
                 "sens": self.v_sens.get(), "workers": int(self.cfg.get("workers") or 0)}
 
@@ -430,7 +463,7 @@ class App:
             messagebox.showinfo(APP_NAME, "검사할 폴더나 FTP를 먼저 추가해주세요.")
             return
         o = self._opts()
-        self.cfg.update({k: o[k] for k in ("mode", "thumbs", "broken", "audio", "precise", "sens")})
+        self.cfg.update({k: o[k] for k in ("mode", "thumbs", "dur", "broken", "audio", "precise", "sens")})
         save_cfg(self.cfg)
         srcs = []
         for t in self.cfg["targets"]:
@@ -541,6 +574,33 @@ class App:
             return
         self.set_result(res)
         self.status(f"저장된 결과를 열었습니다: {s['name']}")
+
+    def delete_saved(self):
+        """저장된 검색 결과(json+엑셀)를 휴지통으로. 영상 파일과 이동 기록 폴더는 건드리지 않음"""
+        sel = [self.saved_items[i] for i in self.saved.curselection()]
+        if not sel:
+            messagebox.showinfo(APP_NAME, "삭제할 검색 결과를 왼쪽 목록에서 선택해주세요.")
+            return
+        names = "\n".join("· " + x["name"] for x in sel[:10]) + (f"\n… 외 {len(sel) - 10}개" if len(sel) > 10 else "")
+        if not messagebox.askyesno(APP_NAME, f"검색 결과 {len(sel)}개를 휴지통으로 보낼까요?\n\n{names}\n\n"
+                                             "(영상 파일과 '중복자료' 폴더는 그대로입니다)"):
+            return
+        paths = []
+        for x in sel:
+            base = os.path.splitext(x["path"])[0]
+            paths += [p for p in (x["path"], base + ".xlsx") if os.path.exists(p)]
+            if self.res and self.res.get("_path") == x["path"]:
+                self.res = None
+                self.render_sets()
+                self.render_broken()
+                self.render_moves()
+                self.res_title.config(text="결과 없음")
+                self.sum_lbl.config(text="")
+        try:
+            to_recycle(paths)
+        except Exception as e:
+            messagebox.showwarning(APP_NAME, f"일부를 지우지 못했습니다. (엑셀로 열려 있으면 닫고 다시 시도)\n{e}")
+        self._refresh_saved()
 
     def open_saved_xlsx(self):
         s = self._sel_saved()
@@ -1693,7 +1753,14 @@ def _ui_test(app, root, res, d):
     except Exception as e:
         print("reload fail", e, flush=True)
         xlsx_ok = False
-    print("undo_ok", undo_ok, "xlsx_ok", xlsx_ok, "saved", len(app.saved_items), flush=True)
+    # 저장된 결과 삭제
+    n0 = len(app.saved_items)
+    app._refresh_saved(select=res["_path"])
+    app.delete_saved()
+    del_ok = (len(app.saved_items) == n0 - 1 and not os.path.exists(res["_path"])
+              and not os.path.exists(os.path.splitext(res["_path"])[0] + ".xlsx"))
+    print("undo_ok", undo_ok, "xlsx_ok", xlsx_ok, "del_ok", del_ok, "saved", n0, flush=True)
+    xlsx_ok = xlsx_ok and del_ok
     return cards >= 1 and side_ok and moved_ok and undo_ok and xlsx_ok
 
 

@@ -144,7 +144,7 @@ def run(log=print):
     try:
         qc = cachemod.Cache(os.path.join(d, "_cache_q.db"))
         t3 = time.time()
-        qr = scanner.Scan([sources.LocalSource(d)], {"mode": "quick", "thumbs": False}, None, qc).run()
+        qr = scanner.Scan([sources.LocalSource(d)], {"mode": "quick", "thumbs": False, "dur": False}, None, qc).run()
         qc.close()
         log(f"빠른 검사 {time.time() - t3:.2f}s")
         qsets = [sorted(qr["items"][i]["name"] for i in s["items"]) for s in qr["sets"]]
@@ -160,10 +160,20 @@ def run(log=print):
         ok = False
     finally:
         fftools.run, fftools.popen, fingerprint.thumbnail = saved
-    # 빠른 검사 + 썸네일: 찾은 중복만 1장
+    # 빠른 검사는 파일 전체를 읽지 않아야 함
+    import fingerprint as _fp
+    _fh = _fp.full_hash
+    _fp.full_hash = blocked
+    # 빠른 검사 + 길이 비교 + 썸네일
     qc = cachemod.Cache(os.path.join(d, "_cache_q2.db"))
     qr = scanner.Scan([sources.LocalSource(d)], {"mode": "quick", "thumbs": True}, None, qc).run()
     qc.close()
+    _fp.full_hash = _fh
+    durs = [(qr["items"][i].get("info") or {}).get("duration") for s in qr["sets"] for i in s["items"]]
+    log("빠른 검사 길이:", durs)
+    if not durs or not all(durs):
+        log("FAIL 길이 비교 정보 없음")
+        ok = False
     th = [qr["items"][i].get("thumb") for s in qr["sets"] for i in s["items"]]
     sd = [qr["items"][i].get("side") for s in qr["sets"] for i in s["items"]]
     log("빠른 검사 썸네일:", [bool(t and os.path.exists(t)) for t in th], "자막:", [x and x.get("subs") for x in sd])
