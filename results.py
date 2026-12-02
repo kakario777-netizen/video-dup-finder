@@ -83,6 +83,57 @@ def save(res, path=None):
     return path
 
 
+# ───────────── 뒤에서 저장 (화면 멈춤 방지) ─────────────
+import threading  # noqa: E402
+
+_q_lock = threading.Lock()
+_pending = {}
+_worker = None
+_idle = threading.Event()
+_idle.set()
+
+
+def save_async(res):
+    """지금 상태를 글자로 떠 두고(빠름), 파일 쓰기·엑셀 만들기는 뒤에서 → 화면이 멈추지 않음"""
+    global _worker
+    path = res.get("_path") or new_path(res)
+    res["_path"] = path
+    body = {k: v for k, v in _enc(res).items() if not k.startswith("_")}
+    snap = json.dumps(body, ensure_ascii=False)
+    with _q_lock:
+        _pending[path] = snap  # 같은 파일 저장이 밀려 있으면 최신 것만
+        _idle.clear()
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(target=_work, daemon=True)
+            _worker.start()
+    return path
+
+
+def _work():
+    while True:
+        with _q_lock:
+            if not _pending:
+                _idle.set()
+                return
+            path, snap = _pending.popitem()
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(snap)
+            os.replace(tmp, path)
+            try:
+                write_xlsx(json.loads(snap), os.path.splitext(path)[0] + ".xlsx")
+            except PermissionError:
+                pass  # 엑셀이 열려 있으면 다음 저장 때 갱신
+        except Exception:
+            pass
+
+
+def flush(timeout=30):
+    """밀린 저장이 끝날 때까지 기다림 (프로그램 닫을 때)"""
+    _idle.wait(timeout)
+
+
 def load(path):
     with open(path, encoding="utf-8") as f:
         res = _dec(json.load(f))

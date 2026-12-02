@@ -17,7 +17,16 @@ VIDEO_EXT = {
     ".dat", ".k3g", ".skm", ".evo", ".nsv", ".amv", ".mod", ".tod", ".dvr-ms", ".wtv", ".bik", ".hdmov",
 }
 SUB_EXT = {".srt", ".smi", ".sami", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".txt", ".lrc"}
-SKIP_DIRS = {"중복자료", "깨진영상", "$RECYCLE.BIN", "System Volume Information", "#recycle", "@eaDir", ".Trash"}
+# 검사하지 않는 폴더 (휴지통·NAS 시스템 폴더 등, 대소문자 무시)
+SKIP_DIRS = {x.lower() for x in (
+    "중복자료", "깨진영상", "$RECYCLE.BIN", "RECYCLER", "RECYCLED", "System Volume Information",
+    "Network Trash Folder", "Temporary Items", "TheVolumeSettingsFolder", "lost+found",
+    "#recycle", "#snapshot", "@eaDir", "@Recycle", "@Recently-Snapshot", "@tmp", ".@__thumb",
+    ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd", ".AppleDouble", "$Recycle.Bin")}
+
+
+def skip_dir(name):
+    return name.lower() in SKIP_DIRS or name.startswith(".")
 
 
 def is_video(name):
@@ -51,7 +60,7 @@ class LocalSource:
         for dp, dns, fns in os.walk(self.root):
             if stop and stop():
                 return
-            dns[:] = [d for d in dns if d not in SKIP_DIRS and not d.startswith(".")]
+            dns[:] = [d for d in dns if not skip_dir(d)]
             for fn in fns:
                 if not is_video(fn):
                     continue
@@ -254,7 +263,7 @@ class FtpSource:
                 for name, isdir, size, mt in ents:
                     p = posixpath.join(d, name)
                     if isdir:
-                        if name not in SKIP_DIRS and not name.startswith("."):
+                        if not skip_dir(name):
                             stack.append(p)
                     elif is_video(name):
                         if not mt:

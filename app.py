@@ -183,6 +183,10 @@ class App:
         self.rendered = 0
         self.cards = {}
         self.view_sets = []
+        self.thumb_q = []
+        self.thumb_tried = set()
+        self.thumb_labels = {}
+        self.thumb_worker = None
         self._style()
         self._build()
         self._refresh_targets()
@@ -542,7 +546,7 @@ class App:
             self.status("검사를 중지했습니다.")
             return
         self.prog.config(value=1000)
-        path = results.save(res)
+        path = results.save_async(res)
         self.set_result(res)
         self._refresh_saved(select=path)
         self.status(f"검사 끝 ({fpm.fmt_t(res['elapsed'])}) · {results.summary(res)} · 결과 저장: {os.path.basename(path)}")
@@ -607,12 +611,14 @@ class App:
         if s:
             x = os.path.splitext(s["path"])[0] + ".xlsx"
             if self.res and self.res.get("_path") == s["path"]:
-                results.save(self.res)
+                results.save_async(self.res)
             fftools.open_file(x)
 
     # ───────────────────────── 결과 표시 ─────────────────────────
     def set_result(self, res):
         self.res = res
+        self.thumb_q = []
+        self.thumb_tried = set()
         self.srcs.update({})
         md = "빠른 검사" if (res.get("options") or {}).get("mode") == "quick" else "내용 검사"
         self.res_title.config(text=f"{res.get('created', '')} · {md} · {', '.join(res.get('targets', []))}")
@@ -687,7 +693,7 @@ class App:
             self._save_job = None
             if self.res:
                 try:
-                    results.save(self.res)
+                    results.save_async(self.res)
                 except Exception:
                     pass
 
@@ -773,7 +779,7 @@ class App:
     def _after_all(self, errs, n):
         self.busy = False
         self.btn_all.config(state="normal")
-        results.save(self.res)
+        results.save_async(self.res)
         self.rerender_keep()
         self.render_broken()
         self.render_moves()
@@ -800,6 +806,7 @@ class App:
         self.imgs = {}
         self.cards = {}
         self._keep_vars = []
+        self.thumb_labels = {}
         self.rendered = 0
         if not self.res:
             return
@@ -859,6 +866,72 @@ class App:
                     d.text(((w - tw) / 2, h / 2 - 7), label, fill=(220, 225, 230))
             self.imgs[key] = ImageTk.PhotoImage(im)
         return self.imgs[key]
+
+    # ───────── 썸네일이 없는 영상은 목록에 보일 때 뒤에서 한 장 뽑아 채움 ─────────
+    def want_thumb(self, iid, label):
+        if not self.cfg.get("thumbs", True) or not self.res:
+            return
+        self.thumb_labels.setdefault(iid, []).append(label)
+        if iid in self.thumb_tried:
+            return
+        self.thumb_tried.add(iid)
+        self.thumb_q.append((self.res, iid))
+        if not self.thumb_worker or not self.thumb_worker.is_alive():
+            self.thumb_worker = threading.Thread(target=self._thumb_work, daemon=True)
+            self.thumb_worker.start()
+
+    def _thumb_work(self):
+        tdir = cachemod.thumb_dir()
+        while self.thumb_q:
+            res, iid = self.thumb_q.pop(0)
+            it = res["items"].get(iid)
+            if not it:
+                continue
+            try:
+                src = self.get_src(it["src"])
+                if src.kind == "local" and not os.path.exists(it["path"]):
+                    continue
+                url = src.input_url(it)
+            except Exception as e:
+                cachemod.log(f"썸네일 준비 실패: {it.get('path')} · {e}")
+                continue
+            tp = os.path.join(tdir, hashlib.md5(f"L|{it['path']}|{it['size']}|{it.get('mtime')}".encode()).hexdigest() + ".jpg")
+            ok = os.path.exists(tp) and os.path.getsize(tp) > 0
+            if not ok:
+                dur = (it.get("info") or {}).get("duration") or 0
+                tries = [dur * 0.12] if dur else [30.0, 3.0, None]
+                for at in tries + ([None] if dur else []):
+                    if fpm.thumbnail(url, dur, tp, at=at):
+                        ok = True
+                        break
+            if ok:
+                # 같은 내용(완전히 같은 파일)은 같은 썸네일 사용
+                for x in res.get("sets", []):
+                    for g in x.get("exact") or []:
+                        if iid in g:
+                            for j in g:
+                                res["items"][j].setdefault("thumb", None)
+                                if not (res["items"][j]["thumb"] and os.path.exists(res["items"][j]["thumb"])):
+                                    res["items"][j]["thumb"] = tp
+                it["thumb"] = tp
+                self.q.append(("call", lambda res=res, it=it: self._thumb_ready(res, it)))
+
+    def _thumb_ready(self, res, it):
+        if res is not self.res:
+            return
+        for iid, labels in list(self.thumb_labels.items()):
+            t = res["items"][iid].get("thumb")
+            if not t or not os.path.exists(t):
+                continue
+            img = self._thumb(t, label=self.ext_label(res["items"][iid]))
+            for lb in labels:
+                try:
+                    if lb.winfo_exists():
+                        lb.config(image=img)
+                except Exception:
+                    pass
+            self.thumb_labels.pop(iid, None)
+        self.save_soon()
 
     @staticmethod
     def ext_label(it):
@@ -941,6 +1014,8 @@ class App:
             row.pack(fill="x", padx=6, pady=2)
             im = tk.Label(row, image=self._thumb(it.get("thumb"), label=self.ext_label(it)), bg=rbg, cursor="hand2")
             im.pack(side="left", padx=4, pady=4)
+            if not (it.get("thumb") and os.path.exists(it["thumb"])):
+                self.want_thumb(iid, im)
             im.bind("<Button-1>", lambda e, it=it: self.play(it))
             # 오른쪽: 남김/옮김 + 자막·폴더
             if not done and not gone:
@@ -955,9 +1030,13 @@ class App:
                 tk.Label(nl, text=" 남김 추천 ", bg="#27ae60", fg="white", font=(FONT, 8, "bold")).pack(side="left", padx=6)
             if gone:
                 tk.Label(nl, text=" 이동함 ", bg="#95a5a6", fg="white", font=(FONT, 8, "bold")).pack(side="left", padx=6)
+            # 위치(폴더 경로) — 가장 중요해서 크고 진하게, 누르면 폴더 열기
+            dl = tk.Label(tx, text="위치  " + it["dir"], bg=rbg, fg="#0b4f8a", anchor="w", font=(FONT, 11, "bold"),
+                          cursor="hand2", wraplength=760, justify="left")
+            dl.pack(anchor="w", pady=(1, 1))
+            dl.bind("<Button-1>", lambda e, it=it: self.open_dir(it))
             tk.Label(tx, text=label_info(it.get("info"), it["size"], it.get("mtime")), bg=rbg, fg="#333",
                      anchor="w").pack(anchor="w")
-            tk.Label(tx, text=it["dir"], bg=rbg, fg="#777", anchor="w", font=(FONT, 9)).pack(anchor="w")
             si = it.get("side")
             if si and (si.get("subs") or si.get("lone_folder")) and not gone:
                 bits = []
@@ -983,18 +1062,18 @@ class App:
         r1.pack(anchor="e")
         is_pick = s.get("pick") == iid
         # 남김(세트에서 하나) — 누르면 나머지는 자동으로 옮김
-        tk.Button(r1, text="● 남김" if is_pick else "○ 남김", width=7, font=(FONT, 10, "bold"),
+        tk.Button(r1, text="● 남김" if is_pick else "○ 남김", width=8, height=2, font=(FONT, 13, "bold"),
                   bg="#27ae60" if is_pick else "#ffffff", fg="white" if is_pick else "#27ae60",
                   activebackground="#2ecc71", relief="raised" if not is_pick else "sunken", bd=1, cursor="hand2",
-                  command=lambda: self.set_pick(s, iid)).pack(side="left", padx=1)
+                  command=lambda: self.set_pick(s, iid)).pack(side="left", padx=2, pady=2)
         # 추가 남김 — 둘 이상 남기고 싶을 때만
         ve = tk.BooleanVar(value=c["extra"] and not is_pick)
-        tk.Checkbutton(r1, text="추가 남김", variable=ve, bg=rbg, activebackground=rbg, font=(FONT, 9),
+        tk.Checkbutton(r1, text="추가 남김", variable=ve, bg=rbg, activebackground=rbg, font=(FONT, 11),
                        state="disabled" if is_pick else "normal", cursor="hand2",
                        command=lambda: self.set_extra(s, iid, ve.get())).pack(side="left", padx=(6, 0))
         self._keep_vars.append(ve)
         act = c["act"]
-        st = tk.Label(r1, text={"keep": "남김", "move": "→ 옮김"}.get(act, "미정"), width=6, font=(FONT, 10, "bold"),
+        st = tk.Label(r1, text={"keep": "남김", "move": "→ 옮김"}.get(act, "미정"), width=6, font=(FONT, 12, "bold"),
                       bg=rbg, fg={"keep": "#27ae60", "move": "#c0392b"}.get(act, "#aaa"))
         st.pack(side="left", padx=(6, 0))
         if c["act"] == "move":
@@ -1035,6 +1114,13 @@ class App:
         self._card(s)
         if nxt is not None:
             self.cards[s["no"]].pack_configure(before=nxt)
+
+    def open_dir(self, it):
+        if it["src"].startswith("local:"):
+            if os.path.exists(it["path"]):
+                fftools.show_in_folder(it["path"])
+            elif os.path.isdir(it["dir"]):
+                fftools.open_file(it["dir"])
 
     def play(self, it):
         if it["src"].startswith("local:"):
@@ -1132,7 +1218,7 @@ class App:
         return out
 
     def _after_move(self, errs, s=None):
-        results.save(self.res)
+        results.save_async(self.res)
         self.render_broken()
         self.render_moves()
         if s is not None:
@@ -1187,7 +1273,7 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _after_undo(self, ok, fail):
-        results.save(self.res)
+        results.save_async(self.res)
         self.render_sets()
         self.render_broken()
         self.render_moves()
@@ -1213,6 +1299,7 @@ class App:
         except Exception:
             pass
         save_cfg(self.cfg)
+        results.flush()
         for s in self.srcs.values():
             s.close()
         self.cache.close()
@@ -1300,8 +1387,12 @@ class DetailDialog(tk.Toplevel):
             if rl:
                 rows.append(("관계", rl))
             for k, (a, b) in enumerate(rows):
-                tk.Label(det, text=a, bg="#ffffff", fg="#777", width=9, anchor="w").grid(row=k, column=0, sticky="w")
-                tk.Label(det, text=b, bg="#ffffff", anchor="w", wraplength=950, justify="left").grid(row=k, column=1, sticky="w")
+                big = a == "위치"
+                tk.Label(det, text=a, bg="#ffffff", fg="#0b4f8a" if big else "#777", width=9, anchor="w",
+                         font=(FONT, 11, "bold") if big else (FONT, 10)).grid(row=k, column=0, sticky="w")
+                tk.Label(det, text=b, bg="#ffffff", anchor="w", wraplength=950, justify="left",
+                         fg="#0b4f8a" if big else "#222",
+                         font=(FONT, 11, "bold") if big else (FONT, 10)).grid(row=k, column=1, sticky="w")
             ch = tk.Frame(f, bg="#f7f9fa")
             ch.pack(fill="x", padx=10, pady=(6, 10))
             c = self.app.choice(s, iid)
@@ -1671,7 +1762,16 @@ def _ui_test(app, root, res, d):
             root.update()
             time.sleep(0.02)
 
+    # 썸네일이 없는 결과도 목록에 보이면 뒤에서 채워져야 함
+    for it in res["items"].values():
+        it["thumb"] = None
     app.set_result(res)
+    t_end = time.time() + 60
+    need = [i for x in res["sets"] for i in x["items"]]
+    while time.time() < t_end and not all(res["items"][i].get("thumb") for i in need):
+        pump(0.3)
+    lazy_ok = all(res["items"][i].get("thumb") and os.path.exists(res["items"][i]["thumb"]) for i in need)
+    print("lazy_thumb_ok", lazy_ok, flush=True)
     pump(0.5)
     cards = len(app.list.inner.winfo_children())
     print("cards:", cards, "broken rows:", len(app.btree.get_children()), flush=True)
@@ -1747,6 +1847,7 @@ def _ui_test(app, root, res, d):
         pump(0.2)
     pump(0.5)
     undo_ok = undo_ok and bulk_ok and thumb_ok and side_card
+    results.flush()
     xlsx_ok = os.path.exists(os.path.splitext(res["_path"])[0] + ".xlsx")
     try:
         xlsx_ok = xlsx_ok and len(results.load(res["_path"]).get("moves", [])) == len(res["moves"]) > 0
@@ -1754,6 +1855,7 @@ def _ui_test(app, root, res, d):
         print("reload fail", e, flush=True)
         xlsx_ok = False
     # 저장된 결과 삭제
+    results.flush()
     n0 = len(app.saved_items)
     app._refresh_saved(select=res["_path"])
     app.delete_saved()
@@ -1761,7 +1863,7 @@ def _ui_test(app, root, res, d):
               and not os.path.exists(os.path.splitext(res["_path"])[0] + ".xlsx"))
     print("undo_ok", undo_ok, "xlsx_ok", xlsx_ok, "del_ok", del_ok, "saved", n0, flush=True)
     xlsx_ok = xlsx_ok and del_ok
-    return cards >= 1 and side_ok and moved_ok and undo_ok and xlsx_ok
+    return lazy_ok and cards >= 1 and side_ok and moved_ok and undo_ok and xlsx_ok
 
 
 def main():

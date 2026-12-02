@@ -370,11 +370,18 @@ def thumbnail(url, dur, out_path, at=None, width=320):
     args = [fftools.FFMPEG, "-nostdin", "-v", "error", "-y"]
     if t > 0:
         args += ["-ss", f"{t:.2f}"]
-    args += ["-i", url, "-frames:v", "1", "-vf", f"scale={width}:-2:flags=bicubic", "-q:v", "4", out_path]
+    args += ["-i", url, "-map", "0:v:0", "-frames:v", "1", "-vf", f"scale={width}:-2:flags=bicubic", "-q:v", "4",
+             "-f", "image2", "-update", "1", out_path]
     try:
-        rc, _, _ = fftools.run(args, timeout=60)
-        return rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0
-    except Exception:
+        rc, _, err = fftools.run(args, timeout=90)
+        ok = rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0
+        if not ok:
+            import cache
+            cache.log(f"썸네일 실패({t:.0f}초 지점): {url[:200]} · rc={rc} · {err.strip()[-300:]}")
+        return ok
+    except Exception as e:
+        import cache
+        cache.log(f"썸네일 오류: {url[:200]} · {e}")
         return False
 
 

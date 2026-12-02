@@ -15,6 +15,19 @@ def data_dir():
     return d
 
 
+def log(msg):
+    """기록 파일(log.txt, 이 PC 안에만) — 문제 원인 확인용"""
+    import time
+    try:
+        p = os.path.join(data_dir(), "log.txt")
+        if os.path.exists(p) and os.path.getsize(p) > 2_000_000:
+            os.replace(p, p + ".old")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
+
+
 def thumb_dir():
     d = os.path.join(data_dir(), "thumbs")
     os.makedirs(d, exist_ok=True)
