@@ -138,20 +138,34 @@ class Scrollable(ttk.Frame):
         if self.on_bottom and float(b) > 0.92:
             self.on_bottom()
 
+    _all = []
+    _bound = False
+
     def bind_all_wheel(self):
+        """마우스 휠: 프로그램 전체에 한 번만 연결하고, 커서 아래 목록만 스크롤"""
+        Scrollable._all.append(self)
+        if Scrollable._bound:
+            return
+        Scrollable._bound = True
+
         def wheel(e):
             w = e.widget
-            while w is not None:
-                if w is self.canvas or w is self.inner:
-                    break
-                try:
-                    w = w.master
-                except Exception:
-                    w = None
-            if w is None:
+            Scrollable._all[:] = [x for x in Scrollable._all if x.winfo_exists()]
+            targets = {str(x.canvas): x for x in Scrollable._all}
+            targets.update({str(x.inner): x for x in Scrollable._all})
+            try:
+                path = str(w)
+            except Exception:
                 return
-            d = -1 if (getattr(e, "num", 0) == 4 or e.delta > 0) else 1
-            self.canvas.yview_scroll(d * 3, "units")
+            hit = None
+            for k, x in targets.items():
+                if path == k or path.startswith(k + "."):
+                    if hit is None or len(k) > len(str(hit.canvas)):
+                        hit = x
+            if hit is None:
+                return
+            d = -1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0) else 1
+            hit.canvas.yview_scroll(d * 3, "units")
 
         self.canvas.bind_all("<MouseWheel>", wheel, add="+")
         self.canvas.bind_all("<Button-4>", wheel, add="+")
@@ -546,7 +560,7 @@ class App:
             self.status("검사를 중지했습니다.")
             return
         self.prog.config(value=1000)
-        path = results.save_async(res)
+        path = results.save_async(res, xlsx=True)
         self.set_result(res)
         self._refresh_saved(select=path)
         self.status(f"검사 끝 ({fpm.fmt_t(res['elapsed'])}) · {results.summary(res)} · 결과 저장: {os.path.basename(path)}")
@@ -608,11 +622,22 @@ class App:
 
     def open_saved_xlsx(self):
         s = self._sel_saved()
-        if s:
-            x = os.path.splitext(s["path"])[0] + ".xlsx"
-            if self.res and self.res.get("_path") == s["path"]:
-                results.save_async(self.res)
-            fftools.open_file(x)
+        if not s:
+            return
+        x = os.path.splitext(s["path"])[0] + ".xlsx"
+        self.status("엑셀 만드는 중…")
+        self.root.update_idletasks()
+        try:
+            res = self.res if (self.res and self.res.get("_path") == s["path"]) else results.load(s["path"])
+            results.flush()
+            results.write_xlsx(res, x)
+        except PermissionError:
+            messagebox.showinfo(APP_NAME, "엑셀이 이미 열려 있어 새로 만들지 못했습니다. 엑셀을 닫고 다시 눌러주세요.")
+        except Exception as e:
+            messagebox.showwarning(APP_NAME, f"엑셀을 만들지 못했습니다.\n{e}")
+            return
+        self.status("엑셀을 열었습니다.")
+        fftools.open_file(x)
 
     # ───────────────────────── 결과 표시 ─────────────────────────
     def set_result(self, res):
@@ -844,7 +869,7 @@ class App:
     def _render_more(self):
         if not self.res or self.rendered >= len(self.view_sets):
             return
-        end = min(len(self.view_sets), self.rendered + 40)
+        end = min(len(self.view_sets), self.rendered + 25)
         for s in self.view_sets[self.rendered:end]:
             self._card(s)
         self.rendered = end
@@ -919,9 +944,15 @@ class App:
     def _thumb_ready(self, res, it):
         if res is not self.res:
             return
-        for iid, labels in list(self.thumb_labels.items()):
+        ids = [it["id"]] if it.get("id") else []
+        for x in res.get("sets", []):
+            for g in x.get("exact") or []:
+                if it.get("id") in g:
+                    ids += g
+        for iid in set(ids):
+            labels = self.thumb_labels.pop(iid, None)
             t = res["items"][iid].get("thumb")
-            if not t or not os.path.exists(t):
+            if not labels or not t or not os.path.exists(t):
                 continue
             img = self._thumb(t, label=self.ext_label(res["items"][iid]))
             for lb in labels:
@@ -930,8 +961,6 @@ class App:
                         lb.config(image=img)
                 except Exception:
                     pass
-            self.thumb_labels.pop(iid, None)
-        self.save_soon()
 
     @staticmethod
     def ext_label(it):
@@ -1299,6 +1328,12 @@ class App:
         except Exception:
             pass
         save_cfg(self.cfg)
+        if self.res:
+            try:
+                results.flush()
+                results.save(self.res)  # 닫을 때 한 번 엑셀까지 최신으로
+            except Exception:
+                pass
         results.flush()
         for s in self.srcs.values():
             s.close()

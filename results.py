@@ -93,15 +93,16 @@ _idle = threading.Event()
 _idle.set()
 
 
-def save_async(res):
-    """지금 상태를 글자로 떠 두고(빠름), 파일 쓰기·엑셀 만들기는 뒤에서 → 화면이 멈추지 않음"""
+def save_async(res, xlsx=False):
+    """지금 상태를 글자로 떠 두고(빠름), 파일 쓰기는 뒤에서. 엑셀은 xlsx=True 일 때만(무거움)"""
     global _worker
     path = res.get("_path") or new_path(res)
     res["_path"] = path
     body = {k: v for k, v in _enc(res).items() if not k.startswith("_")}
     snap = json.dumps(body, ensure_ascii=False)
     with _q_lock:
-        _pending[path] = snap  # 같은 파일 저장이 밀려 있으면 최신 것만
+        old = _pending.get(path)
+        _pending[path] = (snap, xlsx or bool(old and old[1]))  # 밀려 있으면 최신 것만
         _idle.clear()
         if _worker is None or not _worker.is_alive():
             _worker = threading.Thread(target=_work, daemon=True)
@@ -115,16 +116,17 @@ def _work():
             if not _pending:
                 _idle.set()
                 return
-            path, snap = _pending.popitem()
+            path, (snap, want_x) = _pending.popitem()
         try:
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(snap)
             os.replace(tmp, path)
-            try:
-                write_xlsx(json.loads(snap), os.path.splitext(path)[0] + ".xlsx")
-            except PermissionError:
-                pass  # 엑셀이 열려 있으면 다음 저장 때 갱신
+            if want_x:
+                try:
+                    write_xlsx(json.loads(snap), os.path.splitext(path)[0] + ".xlsx")
+                except PermissionError:
+                    pass  # 엑셀이 열려 있으면 다음 저장 때 갱신
         except Exception:
             pass
 
