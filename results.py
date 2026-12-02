@@ -131,6 +131,24 @@ def _work():
             pass
 
 
+def xlsx_in_background(res):
+    """엑셀을 별도 작업(다른 프로세스)으로 만듦 → 프로그램 화면은 전혀 멈추지 않음"""
+    import subprocess
+    import sys
+    path = save_async(res)
+    flush()
+    out = os.path.splitext(path)[0] + ".xlsx"
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        cmd = [sys.executable or sys.argv[0], "--xlsx", path, out]
+    else:
+        cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), "--xlsx", path, out]
+    try:
+        subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        save_async(res, xlsx=True)  # 안 되면 예전 방식
+
+
 def flush(timeout=30):
     """밀린 저장이 끝날 때까지 기다림 (프로그램 닫을 때)"""
     _idle.wait(timeout)

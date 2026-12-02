@@ -560,7 +560,8 @@ class App:
             self.status("검사를 중지했습니다.")
             return
         self.prog.config(value=1000)
-        path = results.save_async(res, xlsx=True)
+        path = results.save_async(res)
+        results.xlsx_in_background(res)
         self.set_result(res)
         self._refresh_saved(select=path)
         self.status(f"검사 끝 ({fpm.fmt_t(res['elapsed'])}) · {results.summary(res)} · 결과 저장: {os.path.basename(path)}")
@@ -804,7 +805,7 @@ class App:
     def _after_all(self, errs, n):
         self.busy = False
         self.btn_all.config(state="normal")
-        results.save_async(self.res)
+        results.xlsx_in_background(self.res)  # 한번에 정리 후 엑셀도 최신으로(화면 안 멈춤)
         self.rerender_keep()
         self.render_broken()
         self.render_moves()
@@ -1247,7 +1248,7 @@ class App:
         return out
 
     def _after_move(self, errs, s=None):
-        results.save_async(self.res)
+        results.xlsx_in_background(self.res)  # 정리했으니 엑셀도 최신으로(화면 안 멈춤)
         self.render_broken()
         self.render_moves()
         if s is not None:
@@ -1302,7 +1303,7 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _after_undo(self, ok, fail):
-        results.save_async(self.res)
+        results.xlsx_in_background(self.res)
         self.render_sets()
         self.render_broken()
         self.render_moves()
@@ -1330,8 +1331,7 @@ class App:
         save_cfg(self.cfg)
         if self.res:
             try:
-                results.flush()
-                results.save(self.res)  # 닫을 때 한 번 엑셀까지 최신으로
+                results.xlsx_in_background(self.res)  # 닫을 때 엑셀까지 최신으로(창은 바로 닫힘)
             except Exception:
                 pass
         results.flush()
@@ -1871,7 +1871,22 @@ def _ui_test(app, root, res, d):
     while time.time() < t_end and getattr(app, "busy", False):
         pump(0.2)
     pump(0.5)
-    bulk_ok = excl_ok and (len(asked) == 2 and not os.path.exists(os.path.join(d, "복사본")) and s.get("status") == "done")
+    xp = os.path.splitext(res["_path"])[0] + ".xlsx"
+    t_end = time.time() + 30
+    while time.time() < t_end:
+        try:
+            from openpyxl import load_workbook
+            vals = [r[5] for r in load_workbook(xp).active.iter_rows(min_row=5, values_only=True)]
+            if "이동함" in vals:
+                break
+        except Exception:
+            pass
+        pump(0.5)
+    else:
+        vals = []
+    xbg_ok = "이동함" in vals
+    print("xlsx_bg_ok", xbg_ok, flush=True)
+    bulk_ok = xbg_ok and excl_ok and (len(asked) == 2 and not os.path.exists(os.path.join(d, "복사본")) and s.get("status") == "done")
     thumbs = [res["items"][i].get("thumb") for x in res["sets"] for i in x["items"]]
     thumb_ok = all(t and os.path.exists(t) for t in thumbs)
     side_card = res["items"][cid].get("side", {}).get("subs") == ["원본 A 복사.srt"]
@@ -1902,6 +1917,13 @@ def _ui_test(app, root, res, d):
 
 
 def main():
+    if "--xlsx" in sys.argv:  # 엑셀 만들기 전용 실행 (화면 없음)
+        i = sys.argv.index("--xlsx")
+        try:
+            results.write_xlsx(results.load(sys.argv[i + 1]), sys.argv[i + 2])
+        except Exception as e:
+            cachemod.log(f"엑셀 만들기 실패: {e}")
+        return
     test = "--selftest" in sys.argv
     if test:
         import tempfile
