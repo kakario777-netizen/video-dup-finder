@@ -195,6 +195,7 @@ class App:
         self.srcs = {}
         self.imgs = {}
         self.rendered = 0
+        self.page = 0
         self.cards = {}
         self.view_sets = []
         self.thumb_q = []
@@ -342,18 +343,21 @@ class App:
         cb = ttk.Combobox(fb, textvariable=self.v_filter, state="readonly", width=16,
                           values=["전체"] + list(results.KIND_NAME.values()))
         cb.pack(side="left", padx=4)
-        cb.bind("<<ComboboxSelected>>", lambda e: self.render_sets())
+        cb.bind("<<ComboboxSelected>>", lambda e: self.render_sets(page=0))
         self.v_chk = tk.StringVar(value="전체")
         cb2 = ttk.Combobox(fb, textvariable=self.v_chk, state="readonly", width=10, values=["전체", "미확인만", "확인한 것만"])
         cb2.pack(side="left", padx=4)
-        cb2.bind("<<ComboboxSelected>>", lambda e: self.render_sets())
+        cb2.bind("<<ComboboxSelected>>", lambda e: self.render_sets(page=0))
         self.v_hide = tk.BooleanVar(value=self.cfg.get("hide_done", False))
-        ttk.Checkbutton(fb, text="정리 끝난 세트 숨기기", variable=self.v_hide, command=self.render_sets).pack(side="left", padx=8)
+        ttk.Checkbutton(fb, text="정리 끝난 세트 숨기기", variable=self.v_hide,
+                        command=lambda: self.render_sets(page=0)).pack(side="left", padx=8)
         self.btn_all = ttk.Button(fb, text="한번에 정리", style="Big.TButton", command=self.organize_all)
         self.btn_all.pack(side="right")
         self.sum_lbl = ttk.Label(fb, text="", foreground="#555")
         self.sum_lbl.pack(side="right", padx=8)
-        self.list = Scrollable(t1, on_bottom=self._render_more)
+        self.navbar = ttk.Frame(t1)
+        self.navbar.pack(fill="x", pady=(0, 4))
+        self.list = Scrollable(t1)
         self.list.pack(fill="both", expand=True)
         # 탭2: 깨진 영상
         t2 = ttk.Frame(self.nb, padding=4)
@@ -643,6 +647,7 @@ class App:
     # ───────────────────────── 결과 표시 ─────────────────────────
     def set_result(self, res):
         self.res = res
+        self.page = 0
         self.thumb_q = []
         self.thumb_tried = set()
         self.srcs.update({})
@@ -672,10 +677,7 @@ class App:
             y = self.list.canvas.yview()[0]
         except Exception:
             y = 0
-        n = self.rendered
         self.render_sets()
-        while self.rendered < min(n, len(self.view_sets)):
-            self._render_more()
         self.root.update_idletasks()
         self.list.canvas.yview_moveto(y)
 
@@ -826,8 +828,56 @@ class App:
             return False
         return True
 
-    def render_sets(self):
+    # 화면 도구 한계(목록 높이 약 32,000픽셀) 때문에 페이지로 나눠 보여줌
+    PAGE_SETS = 40
+    PAGE_ROWS = 110
+
+    def _pages(self):
+        """보이는 세트를 페이지로 나눔 (세트 40개 또는 영상 110줄마다)"""
+        pages, cur, rows = [], [], 0
+        for x in self.view_sets:
+            n = len(x["items"])
+            if cur and (len(cur) >= self.PAGE_SETS or rows + n > self.PAGE_ROWS):
+                pages.append(cur)
+                cur, rows = [], 0
+            cur.append(x)
+            rows += n
+        if cur:
+            pages.append(cur)
+        return pages
+
+    def _nav(self, parent, pages, bg=None):
+        f = tk.Frame(parent, bg=bg) if bg else ttk.Frame(parent)
+        n = len(pages)
+        p = self.page
+        first = sum(len(x) for x in pages[:p]) + 1
+        last = first + len(pages[p]) - 1
+        ttk.Button(f, text="◀ 이전 페이지", state="normal" if p > 0 else "disabled",
+                   command=lambda: self.go_page(p - 1)).pack(side="left")
+        lb = tk.Label(f, text=f"  {p + 1} / {n} 페이지  ·  세트 {first}~{last} / {len(self.view_sets)}  ",
+                      font=(FONT, 10, "bold"))
+        if bg:
+            lb.config(bg=bg)
+        lb.pack(side="left")
+        ttk.Button(f, text="다음 페이지 ▶", state="normal" if p < n - 1 else "disabled",
+                   command=lambda: self.go_page(p + 1)).pack(side="left")
+        if n > 2:
+            vp = tk.StringVar(value=str(p + 1))
+            cbp = ttk.Combobox(f, textvariable=vp, values=[str(i + 1) for i in range(n)], width=5, state="readonly")
+            cbp.pack(side="left", padx=(12, 2))
+            cbp.bind("<<ComboboxSelected>>", lambda e: self.go_page(int(vp.get()) - 1))
+            (tk.Label(f, text="페이지로 이동", bg=bg) if bg else ttk.Label(f, text="페이지로 이동")).pack(side="left")
+        return f
+
+    def go_page(self, p):
+        self.render_sets(page=p)
+
+    def render_sets(self, page=None):
+        if page is not None:
+            self.page = page
         self.cfg["hide_done"] = self.v_hide.get()
+        for w in self.navbar.winfo_children():
+            w.destroy()
         self.list.clear()
         self.imgs = {}
         self.cards = {}
@@ -849,7 +899,17 @@ class App:
             tk.Label(self.list.inner, text="찾은 중복 영상이 없습니다." if not n_all else "표시할 세트가 없습니다.",
                      bg="#f4f5f7", fg="#777", font=(FONT, 12)).pack(pady=40)
             return
-        self._render_more()
+        pages = self._pages()
+        self.page = max(0, min(getattr(self, "page", 0), len(pages) - 1))
+        if len(pages) > 1:
+            self._nav(self.navbar, pages).pack(side="left")
+        for x in pages[self.page]:
+            self._card(x)
+        self.rendered = len(self.view_sets)
+        if len(pages) > 1:
+            bot = self._nav(self.list.inner, pages, bg="#f4f5f7")
+            bot.pack(pady=14)
+        self.list.canvas.yview_moveto(0)
 
     def update_sum(self):
         if not self.res:
