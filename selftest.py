@@ -160,6 +160,16 @@ def run(log=print):
         ok = False
     finally:
         fftools.run, fftools.popen, fingerprint.thumbnail = saved
+    # 제외 폴더: '복사본' 폴더를 빼면 복사본 세트가 없어야 함
+    qc = cachemod.Cache(os.path.join(d, "_cache_x.db"))
+    xr = scanner.Scan([sources.LocalSource(d)], {"mode": "quick", "thumbs": False, "dur": False,
+                                                 "excludes": [os.path.join(d, "복사본")]}, None, qc).run()
+    qc.close()
+    if xr["sets"] or any("복사본" in it["dir"] for it in xr["items"].values()):
+        log("FAIL 제외 폴더가 검사됨")
+        ok = False
+    else:
+        log("제외 폴더 ok")
     # 빠른 검사는 파일 전체를 읽지 않아야 함
     import fingerprint as _fp
     _fh = _fp.full_hash

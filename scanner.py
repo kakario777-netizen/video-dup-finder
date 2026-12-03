@@ -60,7 +60,7 @@ class Scan:
         items = []
         for s in self.srcs.values():
             self.say("list", f"목록 읽는 중: {s.label()}")
-            for it in s.walk(self.stopped):
+            for it in s.walk(self.stopped, opts.get("excludes") or []):
                 items.append(it)
                 if len(items) % 200 == 0:
                     self.say("list", f"영상 파일 {len(items)}개 찾음")

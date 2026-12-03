@@ -42,7 +42,7 @@ def cfg_path():
 
 
 def load_cfg():
-    c = {"targets": [], "mode": "quick", "thumbs": True, "dur": True, "broken": True, "precise": False, "audio": True, "sens": "보통", "workers": 0,
+    c = {"targets": [], "excludes": [], "mode": "quick", "thumbs": True, "dur": True, "broken": True, "precise": False, "audio": True, "sens": "보통", "workers": 0,
          "dest": "", "geometry": "1480x920", "hide_done": False}
     try:
         with open(cfg_path(), encoding="utf-8") as f:
@@ -240,6 +240,9 @@ class App:
         ttk.Button(bf, text="폴더 추가", command=self.add_folder).pack(fill="x")
         ttk.Button(bf, text="FTP 추가", command=self.add_ftp).pack(fill="x", pady=3)
         ttk.Button(bf, text="빼기", command=self.remove_target).pack(fill="x")
+        self.btn_ex = ttk.Button(bf, text="제외 폴더", command=lambda: ExcludeDialog(self))
+        self.btn_ex.pack(fill="x", pady=(3, 0))
+        self._update_ex_btn()
         if TkinterDnD and DND_FILES:
             try:
                 self.tlist.drop_target_register(DND_FILES)
@@ -476,7 +479,8 @@ class App:
     def _opts(self):
         return {"mode": self.v_mode.get(), "thumbs": self.v_thumbs.get(), "dur": self.v_dur.get(), "broken": self.v_broken.get(), "audio": self.v_audio.get(),
                 "precise": self.v_precise.get(),
-                "sens": self.v_sens.get(), "workers": int(self.cfg.get("workers") or 0)}
+                "sens": self.v_sens.get(), "workers": int(self.cfg.get("workers") or 0),
+                "excludes": list(self.cfg.get("excludes") or [])}
 
     def start_scan(self):
         if self.scan:
@@ -1125,6 +1129,8 @@ class App:
                           cursor="hand2", wraplength=760, justify="left")
             dl.pack(anchor="w", pady=(1, 1))
             dl.bind("<Button-1>", lambda e, it=it: self.open_dir(it))
+            if not gone and not done:
+                ttk.Button(nl, text="이 폴더 제외", command=lambda it=it: self.exclude_dir(it)).pack(side="right", padx=4)
             tk.Label(tx, text=label_info(it.get("info"), it["size"], it.get("mtime")), bg=rbg, fg="#333",
                      anchor="w").pack(anchor="w")
             si = it.get("side")
@@ -1204,6 +1210,58 @@ class App:
         self._card(s)
         if nxt is not None:
             self.cards[s["no"]].pack_configure(before=nxt)
+
+    def _update_ex_btn(self):
+        n = len(self.cfg.get("excludes") or [])
+        self.btn_ex.config(text=f"제외 폴더 ({n})" if n else "제외 폴더")
+
+    def exclude_dir(self, it):
+        """결과에서 '이 폴더 제외' → 제외 목록에 추가 + 지금 결과에서도 그 폴더 영상을 뺌"""
+        d = it["dir"]
+        if not messagebox.askyesno(APP_NAME, f"이 폴더(하위 폴더 포함)를 제외할까요?\n\n{d}\n\n"
+                                             "다음 검사부터 이 폴더는 검사하지 않고, 지금 결과에서도 빠집니다.\n"
+                                             "(파일은 건드리지 않습니다 · '제외 폴더'에서 다시 뺄 수 있음)"):
+            return
+        ex = self.cfg.setdefault("excludes", [])
+        if d not in ex:
+            ex.append(d)
+        save_cfg(self.cfg)
+        self._update_ex_btn()
+        self.apply_excludes()
+
+    def apply_excludes(self):
+        """지금 보는 결과에서 제외 폴더 영상을 빼고, 영상이 1개만 남은 세트는 지움"""
+        if not self.res:
+            return
+        ex = self.cfg.get("excludes") or []
+        items = self.res["items"]
+        moved = self.moved_items()
+
+        def out(i):
+            it = items[i]
+            return i not in moved and sources.is_excluded(it["dir"], ex, ftp=not it["src"].startswith("local:"))
+
+        keep_sets = []
+        for x in self.res["sets"]:
+            rest = [i for i in x["items"] if not out(i)]
+            if len(rest) == len(x["items"]):
+                keep_sets.append(x)
+                continue
+            if len(rest) < 2 and x.get("status") != "done":
+                continue
+            x["items"] = rest
+            x["exact"] = [[i for i in g if i in rest] for g in x.get("exact", []) if len([i for i in g if i in rest]) > 1]
+            x["rels"] = [r for r in x.get("rels", []) if r["a"] in rest and r["b"] in rest]
+            if x["keep"] not in rest and rest:
+                x["keep"] = rest[0]
+            if x.get("pick") not in rest:
+                x["pick"] = None
+            keep_sets.append(x)
+        self.res["sets"] = keep_sets
+        self.res["broken"] = [b for b in self.res.get("broken", []) if not out(b["id"])]
+        results.save_async(self.res)
+        self.rerender_keep()
+        self.render_broken()
 
     def open_dir(self, it):
         if it["src"].startswith("local:"):
@@ -1646,6 +1704,73 @@ class DetailDialog(tk.Toplevel):
             self.destroy()
 
 
+# ───────────────────────── 제외 폴더 창 ─────────────────────────
+class ExcludeDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("제외 폴더")
+        self.transient(app.root)
+        self.geometry("720x420")
+        f = ttk.Frame(self, padding=12)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="여기 있는 폴더(하위 폴더 포함)는 검사하지 않습니다.", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, text="FTP 폴더는 경로를 직접 입력하세요 (예: /video/보관함)", foreground="#777").pack(anchor="w")
+        lf = ttk.Frame(f)
+        lf.pack(fill="both", expand=True, pady=8)
+        self.lb = tk.Listbox(lf, font=(FONT, 10), selectmode="extended", activestyle="none")
+        sb = ttk.Scrollbar(lf, command=self.lb.yview)
+        self.lb.configure(yscrollcommand=sb.set)
+        self.lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        r = ttk.Frame(f)
+        r.pack(fill="x")
+        ttk.Button(r, text="폴더 고르기", command=self.pick).pack(side="left")
+        self.v = tk.StringVar()
+        e = ttk.Entry(r, textvariable=self.v, width=44)
+        e.pack(side="left", padx=6)
+        e.bind("<Return>", lambda ev: self.add_text())
+        ttk.Button(r, text="입력한 경로 추가", command=self.add_text).pack(side="left")
+        ttk.Button(r, text="선택한 것 빼기", command=self.remove).pack(side="right")
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=(10, 0))
+        ttk.Button(b, text="닫기", command=self.destroy).pack(side="right")
+        self.refresh()
+
+    def refresh(self):
+        self.lb.delete(0, "end")
+        for p in self.app.cfg.get("excludes") or []:
+            self.lb.insert("end", p)
+        self.app._update_ex_btn()
+
+    def _add(self, p):
+        p = p.strip()
+        if not p:
+            return
+        ex = self.app.cfg.setdefault("excludes", [])
+        if p not in ex:
+            ex.append(p)
+            save_cfg(self.app.cfg)
+            self.app.apply_excludes()
+        self.refresh()
+
+    def pick(self):
+        p = filedialog.askdirectory(title="제외할 폴더", parent=self)
+        if p:
+            self._add(os.path.normpath(p))
+
+    def add_text(self):
+        self._add(self.v.get())
+        self.v.set("")
+
+    def remove(self):
+        ex = self.app.cfg.setdefault("excludes", [])
+        for i in sorted(self.lb.curselection(), reverse=True):
+            del ex[i]
+        save_cfg(self.app.cfg)
+        self.refresh()
+
+
 # ───────────────────────── FTP 추가 창 ─────────────────────────
 class FtpDialog(tk.Toplevel):
     def __init__(self, master, on_ok):
@@ -1964,6 +2089,15 @@ def _ui_test(app, root, res, d):
     except Exception as e:
         print("reload fail", e, flush=True)
         xlsx_ok = False
+    # 결과에서 '이 폴더 제외'
+    app.cfg["excludes"] = []
+    cid_it = res["items"][cid]
+    app.exclude_dir(dict(cid_it, id=cid))
+    pump(0.3)
+    ex_ok = (cid_it["dir"] in app.cfg["excludes"] and all(cid not in x["items"] for x in res["sets"]))
+    print("exclude_ok", ex_ok, flush=True)
+    app.cfg["excludes"] = []
+    xlsx_ok = xlsx_ok and ex_ok
     # 저장된 결과 삭제
     results.flush()
     n0 = len(app.saved_items)

@@ -29,6 +29,31 @@ def skip_dir(name):
     return name.lower() in SKIP_DIRS or name.startswith(".")
 
 
+def _norm_local(p):
+    return os.path.normcase(os.path.abspath(p)).rstrip("\\/")
+
+
+def is_excluded(path, excludes, ftp=False):
+    """사용자가 '제외'한 폴더(또는 그 아래)인지"""
+    if not excludes:
+        return False
+    if ftp:
+        p = "/" + path.strip("/")
+        for e in excludes:
+            e = "/" + e.strip().strip("/")
+            if e != "/" and (p == e or p.startswith(e + "/")):
+                return True
+        return False
+    p = _norm_local(path)
+    for e in excludes:
+        if not e or e.startswith("/") and not os.path.splitdrive(e)[0] and os.sep == "\\":
+            continue  # 윈도우에서 FTP 경로는 건너뜀
+        ne = _norm_local(e)
+        if p == ne or p.startswith(ne + os.sep):
+            return True
+    return False
+
+
 def is_video(name):
     return os.path.splitext(name)[1].lower() in VIDEO_EXT
 
@@ -56,11 +81,13 @@ class LocalSource:
     def label(self):
         return self.root
 
-    def walk(self, stop=None):
+    def walk(self, stop=None, excludes=None):
+        if is_excluded(self.root, excludes):
+            return
         for dp, dns, fns in os.walk(self.root):
             if stop and stop():
                 return
-            dns[:] = [d for d in dns if not skip_dir(d)]
+            dns[:] = [d for d in dns if not skip_dir(d) and not is_excluded(os.path.join(dp, d), excludes)]
             for fn in fns:
                 if not is_video(fn):
                     continue
@@ -248,10 +275,12 @@ class FtpSource:
             out.append((name, isdir, size, 0))
         return out
 
-    def walk(self, stop=None):
+    def walk(self, stop=None, excludes=None):
         with self._lock:
             f = self._conn()
             stack = [self.root]
+            if is_excluded(self.root, excludes, ftp=True):
+                return
             while stack:
                 if stop and stop():
                     return
@@ -263,7 +292,7 @@ class FtpSource:
                 for name, isdir, size, mt in ents:
                     p = posixpath.join(d, name)
                     if isdir:
-                        if not skip_dir(name):
+                        if not skip_dir(name) and not is_excluded(p, excludes, ftp=True):
                             stack.append(p)
                     elif is_video(name):
                         if not mt:
